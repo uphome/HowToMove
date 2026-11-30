@@ -1,0 +1,70 @@
+{
+  "experiment": "agentic_rl_v2",
+  "data": "data",
+  "model": "/data/hjt1/Qwen3-0.6B",
+  "seed": 7,
+  "eval_pool": "experiments/agentic_rl_v2/eval_pool_val_100.json",
+  "sft": {
+    "maps_per_level": 800,
+    "batch_size": 8,
+    "lr": 5e-05,
+    "history_window": 12,
+    "max_seq_len": 4096,
+    "smooth_window": 50,
+    "batch_order": "shuffled",
+    "stages": [
+      {
+        "level": "L0",
+        "epochs": 2,
+        "recovery_per_task": 0,
+        "init_adapter": null,
+        "save_dir": "/tmp/opencode/agentic_rl_v2/sft/l0"
+      },
+      {
+        "level": "L1",
+        "epochs": 1,
+        "recovery_per_task": 2,
+        "init_adapter": "/tmp/opencode/agentic_rl_v2/sft/l0/sft_agent.pt",
+        "save_dir": "/tmp/opencode/agentic_rl_v2/sft/l1"
+      },
+      {
+        "level": "L2",
+        "epochs": 2,
+        "recovery_per_task": 2,
+        "init_adapter": "/tmp/opencode/agentic_rl_v2/sft/l1/sft_agent.pt",
+        "save_dir": "/tmp/opencode/agentic_rl_v2/sft/l2"
+      },
+      {
+        "level": "L3",
+        "epochs": 2,
+        "recovery_per_task": 2,
+        "init_adapter": "/tmp/opencode/agentic_rl_v2/sft/l2/sft_agent.pt",
+        "save_dir": "/tmp/opencode/agentic_rl_v2/sft/l3"
+      },
+      {
+        "level": "L4",
+        "epochs": 2,
+        "recovery_per_task": 2,
+        "init_adapter": "/tmp/opencode/agentic_rl_v2/sft/l3/sft_agent.pt",
+        "save_dir": "/tmp/opencode/agentic_rl_v2/sft/l4"
+      }
+    ]
+  },
+  "grpo": {
+    "init_adapter": "/tmp/opencode/agentic_rl_v2/sft/l4/sft_agent.pt",
+    "pool": "data/grpo/l1_l4_pool.json",
+    "repeats_per_map": 2,
+    "g": 8,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "lr": 1e-05,
+    "max_seq_len": 4096,
+    "history_window": 12,
+    "max_group_size": 8,
+    "eval_every": 50,
+    "eval_batch_size": 8,
+    "resume_optimizer": true,
+    "no_eval": true,
+    "save_root": "/tmp/opencode/agentic_rl_v2/grpo"
+  }
+}

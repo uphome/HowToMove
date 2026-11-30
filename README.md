@@ -361,6 +361,7 @@ L0–L4 顺序 SFT 的逐 step loss（浅蓝）与平滑曲线（深蓝）。
 | **L4** | |
 | [![L4 SFT loss](reports/curves/sft/sft_agent_v3_l4_loss.png)](reports/curves/sft/sft_agent_v3_l4_loss.png) | |
 
+
 > **为什么 epoch 切换处 loss 会明显上升？**
 >
 > SFT 按**精确 prompt 长度**分桶训练：同一 batch 内 prompt 长度一致，
@@ -372,6 +373,11 @@ L0–L4 顺序 SFT 的逐 step loss（浅蓝）与平滑曲线（深蓝）。
 > `0.0218`，整体仍然在下降。若希望边界更连续，可以后续尝试每个 epoch
 > 随机打乱 bucket 顺序。详见
 > [`reports/SFT/L0.md`](reports/SFT/L0.md) 的 3.1 节。
+
+> V2 对 SFT batch 顺序做了改进：每个 epoch 打乱 batch 列表，消除了固定
+> 长 prompt → 短 prompt 的 epoch 边界。改进后的 Loss 曲线见
+> [`reports/AGENTIC_RL_V2/SUMMARY.md`](reports/AGENTIC_RL_V2/SUMMARY.md)
+> 的 SFT 部分。
 
 L4 的 `recovery_depth=3` 对比曲线见：
 [`reports/SFT/L4_RECOVERY_DEPTH3.md`](reports/SFT/L4_RECOVERY_DEPTH3.md)。
@@ -496,6 +502,43 @@ test: +24 个任务
 | **reward range** | |
 | [![GRPO final reward range](reports/curves/grpo/grpo_unified_final_reward_range.png)](reports/curves/grpo/grpo_unified_final_reward_range.png) | |
 
+#### GRPO 曲线怎么读
+
+每个 update 是：
+
+```text
+1 张 hard map
+× G = 8 条轨迹
+→ 一次 GRPO 更新
+```
+
+因此原始 reward / success 曲线会明显上下抖动，主要来自：
+
+- 不同地图的难度差异；
+- level round-robin（早期约 `L1→L2→L3→L4` 循环）；
+- G=8 的采样噪声；
+- reward 和 success 本身相关（成功通常同时带来更高 reward）。
+
+所以**不能把原始逐 update 曲线当作平滑学习曲线**，也不能仅凭它判断
+“某张地图学得好/不好”。深色的 MA20 只用于看趋势。
+
+几个关键现象：
+
+- `grad_norm` 在后期没有归零；但 adapter 每个 chunk 的有效变化在变小，
+  说明是**更新变慢**，不是梯度消失；
+- `ratio_mean ≈ 1`、`clip_frac ≈ 0`，说明单次更新对策略概率的改动很小；
+- 当前 `beta=0`，KL 没有进入 loss，只是诊断量；KL 的 k1 估计可以为负；
+- loss 是 policy-gradient loss，不是监督学习交叉熵，**可以为负**；
+- 训练后期约 update 236–265 的 loss/KL V 形缺口，对应一段 hard L3/L4
+  地图和 mixed-success group：正 advantage 集中在少数成功轨迹上，
+  会让 `pg` 和 `ref - new` KL 同时变负，随后换图后恢复，不是发散。
+
+更详细的曲线分析见：
+
+```text
+reports/GRPO/UNIFIED_FINAL.md
+```
+
 GRPO 详情：
 
 ```text
@@ -610,6 +653,24 @@ agent/runtime.py              MazeAgent：多步 tool-call loop
 ```
 
 推理引擎包含 paged KV cache、scheduler、批量生成和 Triton kernels；
+当前版本已同步上游的 **prefix KV cache（prefill KV 复用）**：
+
+```text
+完全命中：块对齐前缀全部命中 → COW 末块，跳过 prefill 直接 decode
+部分命中：复用最长前缀 KV，只 prefill 未命中后缀
+chunked prefill：长 prompt 切片，与 decode 交替
+链感知 LRU：缓存满时优先淘汰叶节点，容量不足时按需淘汰
+```
+
+多轮 tool-call 的 prompt 是逐轮增长的前缀，因此同一 episode 的后续 turn
+可以复用前面 system/history 的 KV。`RolloutEngine` 默认
+`prefix_cache=True`、`prefix_partial_min=1024`；短前缀会自动回退全量
+prefill，避免负优化。`prefix_partial_min=0` 可强制短前缀也走部分命中，
+用于实验或长历史场景。
+
+训练侧必须在权重更新后清空缓存，否则会复用旧策略的 KV。`RolloutEngine`
+会检测参数版本指纹并自动失效；也可手动 `engine.clear_prefix_cache()`。
+
 同一套推理链路用于：
 
 ```text
@@ -619,7 +680,96 @@ GRPO rollout
 Maze Playground UI
 ```
 
+prefix cache 的 benchmark：
+
+```bash
+python scripts/bench_prefix_cache.py --level L4 --turns 12 --max-tokens 8
+```
+
+在 0.6B eager 引擎上，prefill token 数可大幅下降，但 wall time 只小幅
+改善（主要受 kernel launch / Python 开销限制）；详见 `engine/FORK.md`。
+
+引擎运行状态监控（同进程训练/推理）：
+
+```python
+# 每个 update 追加一行 JSONL；字段见 qwen3/monitoring.py
+engine.append_snapshot(
+    "logs/engine.jsonl", model_id="qwen3-0.6b",
+    step=update, map_id=rec.id, mean_reward=row["mean_reward"],
+)
+```
+
+快照包含 `requests / scheduler / kv / ttft_s / prefix_cache / gpu`；
+`qwen3.monitoring.snapshot(engine)` 可直接返回纯 dict，
+`write_snapshot()` 覆盖写单文件。
+
 推理引擎来源与致谢见文末。
+
+### 5.7 后续实验 V2 / V3
+
+| 实验 | 关键改动 | SFT val/test | final GRPO val/test | 相比上一版 |
+|---|---|---:|---:|---:|
+| V1 | 单步 SFT + hard-map GRPO | 458/454 | 478/478 | baseline |
+| V2 | batch shuffle、固定 val 评估、optimizer resume、同图 2×8 | 439/447 | 482/488 | val +4 / test +10 |
+| V3 | 4-step/8-step SFT + 3200 筛选 + 95 张失败池 GRPO | 4-step 485/475；8-step 484/477 | 486/488 | val +4 / test 0 |
+
+V2 解决了训练流程问题：
+
+- SFT batch 按 epoch 整体 shuffle，消除固定长 prompt → 短 prompt 的 loss 阶梯；
+- GRPO 增加固定 val 100 greedy 评估，每 50 update 观察一次模型变化；
+- 分 chunk 续跑恢复 AdamW optimizer state；
+- 同图 2 × G=8 提供同图适应信号。
+
+主要收益在 test：
+
+```text
+V1: val 478/500, test 478/500
+V2: val 482/500, test 488/500
+```
+
+V3 解决的是多步 SFT 和失败样本利用：
+
+```text
+V2 SFT L4
+→ 4-step SFT
+→ 8-step SFT
+→ 3200 train maps greedy screening
+→ 95 张失败地图
+→ 失败池 GRPO
+```
+
+SFT 大幅超过 V2 SFT：
+
+```text
+V2 SFT:     439/447
+V3 4-step:  485/475
+V3 8-step:  484/477
+```
+
+失败池 GRPO 再提升：
+
+```text
+V3 8-step SFT: val 484/500, test 477/500
+V3 final GRPO: val 486/500, test 488/500
+
+test +11
+L4 test: 90 -> 95
+```
+
+三轮最终结果：
+
+```text
+V1: val 478/500, test 478/500
+V2: val 482/500, test 488/500
+V3: val 486/500, test 488/500
+```
+
+详细报告：
+
+```text
+reports/AGENTIC_RL_V2/SUMMARY.md
+reports/AGENTIC_RL_V3/SUMMARY.md
+```
 
 ---
 

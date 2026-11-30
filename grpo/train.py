@@ -150,6 +150,21 @@ class GRPOTrainer:
         self.optimizer.load_state_dict(blob["optimizer"])
         self.updates = blob.get("updates", 0)
 
+    def load_optimizer(self, path: str) -> bool:
+        """Restore AdamW state from a GRPO checkpoint if it exists.
+
+        SFT checkpoints only contain an adapter.  Returning False there lets
+        callers start a fresh optimizer without hiding a genuinely missing
+        GRPO optimizer state.
+        """
+        blob = torch.load(path, map_location=self.device)
+        state = blob.get("optimizer")
+        if not state:
+            return False
+        self.optimizer.load_state_dict(state)
+        self.updates = int(blob.get("updates", self.updates))
+        return True
+
 
 def samples_from_trajectory(traj, advantage: float,
                             episode: str | None = None) -> list[Sample]:

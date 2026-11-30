@@ -36,6 +36,7 @@ L4 仍有少量失败，格式错误 2(val)+1(test)
 | 文档 | 说明 |
 |---|---|
 | [`DATASET.md`](DATASET.md) | map-only v3：生成、split、map 唯一性、校验、可视化 |
+| [`docs/GRID.md`](../docs/GRID.md) | 四邻域、曼哈顿距离与 detour 的奇偶性 |
 
 核心数据：
 
@@ -150,3 +151,17 @@ scripts/build_grpo_pool.py
 scripts/train_grpo_agent.py
 scripts/render_agent_rollouts.py
 ```
+
+---
+
+## 7. Agentic RL V2
+
+| 文档 | 说明 |
+|---|---|
+| [`AGENTIC_RL_V2/SUMMARY.md`](AGENTIC_RL_V2/SUMMARY.md) | V2 与 V1 的改动、SFT/GRPO 曲线、成功案例和最终结果 |
+
+## 8. Agentic RL V3
+
+| 文档 | 说明 |
+|---|---|
+| [`AGENTIC_RL_V3/SUMMARY.md`](AGENTIC_RL_V3/SUMMARY.md) | 4-step / 8-step SFT、失败池筛选和失败池 GRPO 最终结果 |

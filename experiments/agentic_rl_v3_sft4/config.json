@@ -1,0 +1,21 @@
+{
+  "experiment": "agentic_rl_v3_sft4",
+  "base_adapter": "/tmp/opencode/agentic_rl_v2/sft/l4/sft_agent.pt",
+  "model": "/data/hjt1/Qwen3-0.6B",
+  "data": "data",
+  "seed": 7,
+  "sft": {
+    "mode": "window",
+    "window_turns": 4,
+    "window_stride": 4,
+    "levels": "L0,L1,L2,L3,L4",
+    "maps_per_level": 800,
+    "epochs": 1,
+    "batch_size": 4,
+    "lr": 2e-05,
+    "history_window": 12,
+    "max_seq_len": 4096,
+    "batch_order": "shuffled",
+    "save_dir": "/tmp/opencode/agentic_rl_v3_sft4/sft4"
+  }
+}

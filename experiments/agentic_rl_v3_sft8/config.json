@@ -1,0 +1,27 @@
+{
+  "experiment": "agentic_rl_v3_sft8",
+  "base_adapter": "/tmp/opencode/agentic_rl_v3_sft4/sft4/sft_agent.pt",
+  "model": "/data/hjt1/Qwen3-0.6B",
+  "data": "data",
+  "seed": 7,
+  "sft": {
+    "mode": "window",
+    "window_turns": 8,
+    "window_stride": 8,
+    "levels": "L0,L1,L2,L3,L4",
+    "maps_per_level": 800,
+    "epochs": 1,
+    "batch_size": 4,
+    "lr": 1e-05,
+    "history_window": 12,
+    "max_seq_len": 4096,
+    "batch_order": "shuffled",
+    "save_dir": "/tmp/opencode/agentic_rl_v3_sft8/sft8"
+  },
+  "after_sft": {
+    "screen_split": "train",
+    "screen_levels": "L1,L2,L3,L4",
+    "screen_pool": "/tmp/opencode/agentic_rl_v3_sft8/screen/failed_pool.json",
+    "grpo": "train only failed maps from the 8-step SFT screen"
+  }
+}
