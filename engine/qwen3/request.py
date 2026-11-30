@@ -53,7 +53,9 @@ FINISHED = "finished"      # EOS / 达上限，KV 物理块已归还
 #   finished  → （终点，不可再迁移）
 _VALID_TRANSITIONS = {
     WAITING: (PREFILLING,),
-    PREFILLING: (DECODING, FINISHED),   # prefill 的首个 token 可能直接 EOS
+    # chunked prefill：长 prompt 分多个调度步 prefill，
+    # 未完成时状态保持 prefilling（允许自迁移）
+    PREFILLING: (DECODING, PREFILLING, FINISHED),   # prefill 首 token 可能直接 EOS
     DECODING: (DECODING, FINISHED),
     FINISHED: (),
 }
@@ -92,6 +94,17 @@ class Request:
         self.output_logprobs: list[float] = []  # 与 output_ids 一一对应的原始分布 logprob
         self.num_generated: int = 0       # 已生成 token 数（与 len(output_ids) 同步维护）
         self.state: str = WAITING         # 初始状态：刚创建，等在队列里
+        # 前缀缓存：prompt 完整块的哈希链（Scheduler.add 时计算；
+        # prefill 完成后据此把块登记为可复用缓存）
+        self.prefix_hashes: list[int] = []
+        # 前缀缓存完全命中：首个 decode 输入 = prompt 最后一个 token
+        # （命中跳过 prefill，没有 output_ids，靠它启动自回归）
+        self.prefill_last_token: int | None = None
+        # 前缀缓存部分命中 / chunked prefill：
+        # prefill 只送 input_ids[:, prefill_offset:prefill_end]
+        # （前缀缓存时 offset = 命中块数 × block_size；chunk 时 end 为本步终点）
+        self.prefill_offset: int = 0
+        self.prefill_end: int = self.input_len
 
     # ============================================================
     # 状态查询（只读，不修改任何字段）
@@ -117,10 +130,12 @@ class Request:
         """当前 decode 步要送入模型的 token: (1, 1)。
 
         自回归第 n 步的输入 = 上一步采样出的 token（output_ids 的最后一个）。
-        独立成 property 是因为 decode 时模型只吃这 1 个 token，
-        K/V 历史全部从 KV cache 里读，不再重复过模型。
+        前缀缓存完全命中时没有 prefill 采样，第一步 decode 用 prompt
+        最后一个 token（position = L-1，重算该位置得到首 token logits）。
         """
-        return torch.tensor([[self.output_ids[-1]]], device=self.input_ids.device)
+        tok = self.output_ids[-1] if self.output_ids else self.prefill_last_token
+        assert tok is not None, "decode 前既无生成 token 也无 prompt 末 token"
+        return torch.tensor([[tok]], device=self.input_ids.device)
 
     def is_finished(self) -> bool:
         """生成是否结束（三种情况任一即结束）：
@@ -132,7 +147,8 @@ class Request:
         finish() 归还 KV 物理块。注意 eos 判定只看"最后一个 token"，
         所以 output_ids 非空才检查。
         """
-        eos_ids = (self.eos_token_id if isinstance(self.eos_token_id, (tuple, list, set))
+        eos_ids = (self.eos_token_id
+                   if isinstance(self.eos_token_id, (tuple, list, set))
                    else (self.eos_token_id,))
         return (
             self.state == FINISHED

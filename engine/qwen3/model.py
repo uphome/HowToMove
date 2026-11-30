@@ -9,6 +9,7 @@ import os
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 
 from .config import Qwen3Config
 from .norm import RMSNorm
@@ -33,13 +34,16 @@ class Qwen3Model(nn.Module):
         self.grad_checkpoint = False
 
     def forward(self, input_ids: torch.Tensor,
-                kv_cache=None, input_lens: list[int] | None = None) -> torch.Tensor:
+                kv_cache=None, input_lens: list[int] | None = None,
+                mode: str | None = None) -> torch.Tensor:
         """
         input_ids: (batch, seq_len)
         kv_cache: 单个 PagedKVCache（单请求）| list[PagedKVCache]（批）
                   | None。传入则使用 KV cache（prefill 存，decode 读+存）
         input_lens: 批内各请求的有效长度（prefill 批右 pad 后必须传入，
                     否则模型无法知道每请求的真实边界）。decode 批不需要。
+        mode:       "prefill" | "decode" | None（自动推断）。前缀缓存部分命中
+                    的 prefill 后缀也满足 seq_len>0，必须由调度方显式区分。
         returns: logits (batch, seq_len, vocab_size)
 
         批量设计（continuous batching 基础）：
@@ -68,7 +72,14 @@ class Qwen3Model(nn.Module):
         hidden_states = self.embed_tokens(input_ids)
 
         row_ids = None   # decode 批的常驻 2D 块表行号（prefill/兜底路径不用）
-        if caches is not None and caches[0].seq_len > 0:
+        # decode 判定：显式 mode 优先。前缀缓存部分命中时 prefill 后缀
+        # 也满足 seq_len>0（seq_len = 命中前缀长度），不能只看 seq_len。
+        is_decode = (
+            mode == "decode" if mode is not None else
+            (caches is not None and caches[0].seq_len > 0 and S == 1
+             and input_lens is None)
+        )
+        if caches is not None and is_decode:
             # ---- Decode 模式 ----
             # ① position_ids 必须逐请求独立：
             #    请求 A 缓存了 100 token → 新 token 位置 = 100
@@ -132,8 +143,15 @@ class Qwen3Model(nn.Module):
             lens = input_lens if input_lens is not None else [S] * B
             # repeat 而非 expand：expand 是共享内存视图，逐行写 pad 会
             # 写穿到所有行（短请求的 pad 会把长请求的位置也改成 0）
-            position_ids = torch.arange(S, device=input_ids.device) \
-                .unsqueeze(0).repeat(B, 1)
+            # 位置从各请求自己的前缀偏移开始（前缀缓存部分命中：
+            # 后缀 token 的绝对位置 = 命中长度 + 后缀内偏移）
+            base = torch.arange(S, device=input_ids.device).unsqueeze(0)
+            if caches is not None:
+                offsets = torch.tensor([c.seq_len for c in caches],
+                                       device=input_ids.device).unsqueeze(1)
+                position_ids = base + offsets
+            else:
+                position_ids = base.repeat(B, 1)
             for i, l_i in enumerate(lens):
                 if l_i < S:
                     position_ids[i, l_i:] = 0
@@ -147,7 +165,10 @@ class Qwen3Model(nn.Module):
                 input_ids.is_cuda
                 and os.environ.get("QWEN3_FLASH_ATTN", "triton") != "pytorch"
             )
-            if use_flash:
+            # 有历史 KV（前缀缓存部分命中）时 attention 走 paged prefill，
+            # 自己处理历史 + 后缀的因果 mask，不需要 4D mask。
+            has_history = caches is not None and any(c.seq_len > 0 for c in caches)
+            if use_flash or has_history:
                 causal_mask = None
             else:
                 row = torch.arange(S, device=input_ids.device).view(1, S, 1)       # (1, S, 1)
@@ -173,12 +194,13 @@ class Qwen3Model(nn.Module):
             if self.grad_checkpoint:
                 hidden_states = torch.utils.checkpoint.checkpoint(
                     layer, hidden_states, causal_mask, position_embeddings,
-                    caches, i, lens, row_ids, use_reentrant=False)
+                    caches, i, lens, row_ids, mode, use_reentrant=False)
             else:
                 hidden_states = layer(hidden_states, causal_mask,
                                       position_embeddings,
                                       kv_cache=caches, layer_idx=i,
-                                      input_lens=lens, row_ids=row_ids)
+                                      input_lens=lens, row_ids=row_ids,
+                                      mode=mode)
 
         # ---- ③ 逐请求推进缓存进度 ----
         # 每个请求的句柄是独立对象，必须逐个 advance（不能只推 caches[0]），
@@ -236,11 +258,13 @@ class Qwen3ForCausalLM(nn.Module):
 
     def forward(self, input_ids: torch.Tensor,
                 kv_cache=None, input_lens: list[int] | None = None,
+                mode: str | None = None,
                 last_positions: torch.Tensor | None = None) -> torch.Tensor:
         """
         input_ids: (batch, seq_len)
         kv_cache: 传入则使用 KV cache（prefill 存，decode 读+存）
         input_lens: prefill 批各请求的有效长度（右 pad 后必须传），decode 不需要
+        mode:       "prefill" | "decode" | None（自动推断）
         last_positions: (batch,) 每请求要出 logits 的位置。给定时只对每个请求
             的该位置做 lm_head，返回 (batch, 1, vocab_size)。
             推理只需要最后一个位置 → 把 prefill 的 (B,S,V) 降到 (B,1,V)，
@@ -248,7 +272,7 @@ class Qwen3ForCausalLM(nn.Module):
         returns: logits (batch, seq_len, vocab_size) 或 (batch, 1, vocab_size)
         """
         hidden_states = self.model(input_ids, kv_cache=kv_cache,
-                                   input_lens=input_lens)
+                                   input_lens=input_lens, mode=mode)
         if last_positions is None:
             return self.lm_head(hidden_states)
         rows = torch.arange(hidden_states.shape[0],

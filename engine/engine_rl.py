@@ -11,12 +11,17 @@
   - 同一个 Scheduler + PagedKVCachePool，一次 generate_batch 内连续批处理；
   - 模型对象由训练侧注入，optimizer.step() 后下一次 rollout 自动是新策略；
   - logprob 取**温度/截断之前**的原始 log_softmax，训练侧直接当 old_logps；
-  - top_k=0 / top_p=1 时走 torch.multinomial，避免对 15 万词表做 full topk。
+  - top_k=0 / top_p=1 时走 torch.multinomial，避免对 15 万词表做 full topk；
+  - prefix KV cache：同一 token 前缀的块级哈希复用；训练侧通过参数版本
+    指纹自动失效，避免 optimizer.step() 后复用旧策略的 KV。
 """
 
 from __future__ import annotations
 
 import math
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass, replace
 
 import torch
@@ -57,6 +62,32 @@ class Sample:
         return sum(self.logprobs) / len(self.logprobs) if self.logprobs else 0.0
 
 
+class RolloutMetrics:
+    """RolloutEngine 的运行计数（与上游 qwen3.monitoring 的字段对齐）。
+
+    线程安全：Playground 的 worker 线程写、UI/训练线程读；
+    整数计数在 GIL 下读写原子，ttfts 用 lock 保护。
+    """
+
+    TTFT_WINDOW = 256
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.start_time = time.perf_counter()
+        self.requests_total = 0       # 提交的请求数（batch 内逐个计）
+        self.finished_total = 0       # 正常结束（stop/length）
+        self.failed_total = 0         # 异常/未完成
+        self.tokens_total = 0         # 累计生成 token 数
+        self.steps_total = 0          # Scheduler 步数（prefill + decode）
+        self.last_batch_size = 0
+        self.ttfts: deque[float] = deque(maxlen=self.TTFT_WINDOW)
+        # 与上游 monitoring.snapshot 的字段兼容；实际值优先读 pool。
+        self.prefix_cache_hits_total = 0
+        self.prefix_cache_hit_blocks_total = 0
+        self.prefill_tokens_total = 0
+        self.decode_tokens_total = 0
+
+
 def _blocks_for(tokens: int) -> int:
     return math.ceil(tokens / BLOCK_SIZE)
 
@@ -77,6 +108,11 @@ class RolloutEngine:
         kv_ratio: float = 0.55,
         runner=None,
         device: torch.device | None = None,
+        prefix_cache: bool = True,
+        prefix_partial_min: int = 1024,
+        chunk_size: int = 0,
+        evict_on_demand: bool = True,
+        auto_invalidate_cache: bool = True,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -85,6 +121,30 @@ class RolloutEngine:
         self.device = device or next(model.parameters()).device
         self.runner = runner          # 预留：CUDA Graph runner 暂未接入
         self._next_id = 0
+
+        # 前缀缓存相关：
+        # - prefix_cache=False 时退化为旧的整段 prefill；
+        # - prefix_partial_min 默认 1024（上游实测短前缀部分命中可能负优化）；
+        #   短 prompt 想强制命中可传 0；
+        # - chunk_size=0 先保持整段 prefill，避免改变现有 rollout 行为；
+        # - auto_invalidate_cache 在参数版本变化时自动清空缓存，防止
+        #   optimizer.step() 后复用旧策略的 KV。
+        self.prefix_cache = bool(prefix_cache)
+        self.auto_invalidate_cache = bool(auto_invalidate_cache)
+        self._scheduler_kwargs = dict(
+            chunk_size=chunk_size,
+            prefix_cache=self.prefix_cache,
+            prefix_partial_min=prefix_partial_min,
+            evict_on_demand=evict_on_demand,
+        )
+        self._weight_fingerprint = None
+        self.metrics = RolloutMetrics()
+        self.stats = {
+            "prefill_calls": 0,
+            "prefill_tokens": 0,
+            "decode_calls": 0,
+            "decode_tokens": 0,
+        }
 
         blocks = _blocks_for(max_seq_len) * max_batch
         blocks = _cap_blocks(blocks, model.config, BLOCK_SIZE, self.device,
@@ -100,7 +160,8 @@ class RolloutEngine:
             max_seq_len=max_seq_len,
             max_requests=max(8, max_batch),
         )
-        self.scheduler = Scheduler(self.pool, batch_size=max_batch)
+        self.scheduler = Scheduler(
+            self.pool, batch_size=max_batch, **self._scheduler_kwargs)
 
     # ---- 生命周期 ----
 
@@ -108,8 +169,61 @@ class RolloutEngine:
         """释放 KV 池 / 调度器引用（模型仍由调用方持有）。"""
         self.scheduler = None
         self.pool = None
+        self._weight_fingerprint = None
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
+
+    def clear_prefix_cache(self) -> None:
+        """清空前缀缓存（权重更新/切换 adapter 后必须调用）。
+
+        只释放 ref=0 的缓存块；生成过程中调用无效且不安全。
+        """
+        if self.pool is not None:
+            self.pool.clear_prefix_cache()
+
+    # ---- 权重变更自动失效（防止复用旧策略 KV） ----
+
+    def _model_fingerprint(self):
+        """参数对象 + 版本 + 数据指针的轻量指纹。
+
+        optimizer.step() / load_state_dict() 会 bump Tensor._version；
+        替换 Parameter 会改变 id/data_ptr。任一变化都意味着缓存里的
+        K/V 不再对应当前权重，必须清空。遍历几百个参数，成本可忽略。
+        """
+        return tuple(
+            (id(p), p.data_ptr(), p._version) for p in self.model.parameters())
+
+    def _maybe_invalidate_cache(self) -> None:
+        if not self.auto_invalidate_cache or self.pool is None:
+            return
+        fp = self._model_fingerprint()
+        if self._weight_fingerprint is None:
+            self._weight_fingerprint = fp
+        elif fp != self._weight_fingerprint:
+            self.pool.clear_prefix_cache()
+            self._weight_fingerprint = fp
+
+    # ---- 运行状态监控（兼容上游 qwen3.monitoring） ----
+
+    def snapshot(self, model_id: str = "") -> dict:
+        """采集一次引擎状态快照（纯 dict，可直接 json.dump）。
+
+        与上游 ``qwen3.monitoring.snapshot(engine)`` 等价；这里提供
+        实例方法，方便训练循环/Playground 直接调用。
+        """
+        from qwen3.monitoring import snapshot as _snapshot
+        return _snapshot(self, model_id)
+
+    def append_snapshot(self, path: str, model_id: str = "", **extra) -> dict:
+        """采集快照并追加一行 JSONL（训练每个 step 一行）。"""
+        from qwen3.monitoring import append_snapshot as _append
+        return _append(path, self, model_id, **extra)
+
+    def write_snapshot(self, path: str, model_id: str = "", **extra) -> dict:
+        """采集快照并覆盖写单个 JSON（调试/一次性导出）。"""
+        from qwen3.monitoring import write_snapshot as _write
+        return _write(path, self, model_id, **extra)
+
 
     def __enter__(self) -> "RolloutEngine":
         return self
@@ -139,7 +253,6 @@ class RolloutEngine:
         if sampling.max_tokens < 1:
             raise ValueError("max_tokens must be >= 1")
 
-        total_blocks = 0
         for ids in prompt_ids:
             if not ids:
                 raise ValueError("empty prompt")
@@ -147,14 +260,19 @@ class RolloutEngine:
                 raise ValueError(
                     f"prompt {len(ids)} + max_tokens {sampling.max_tokens} "
                     f"> max_seq_len {self.max_seq_len}")
-            total_blocks += _blocks_for(len(ids) + sampling.max_tokens)
-        if total_blocks > self.pool.free_count:
-            raise RuntimeError(
-                f"KV 池容量不足: 本批需要 {total_blocks} 块，"
-                f"剩余 {self.pool.free_count} 块（可调大 max_seq_len / kv_ratio）")
 
+        # 权重变了就丢弃旧策略的 KV；否则 GRPO 的 old_logps 会静默错位。
+        self._maybe_invalidate_cache()
+
+        t_start = time.perf_counter()
+        self.metrics.requests_total += len(prompt_ids)
+        ttft = None        # 本批首个采样 token 的延迟（批内请求共享）
         reqs: list[Request] = []
         finished: dict[int, Request] = {}
+        # 已入队请求预留的 free 块数（含 decode 空间）。命中块从需求中
+        # 扣除，避免 batch 内多个请求互相超卖；容量不足时 Scheduler 会
+        # 先淘汰 ref=0 的缓存块，再决定是否拒绝。
+        reserved_blocks = 0
         try:
             for ids in prompt_ids:
                 req = Request(
@@ -165,15 +283,28 @@ class RolloutEngine:
                     eos_token_id=sampling.eos_token_id,
                 )
                 self._next_id += 1
-                self.scheduler.add(req)
+                needed = _blocks_for(len(ids) + sampling.max_tokens)
+                hit_blocks = self.scheduler.add(
+                    req, reserved_blocks=reserved_blocks)
+                reserved_blocks += max(0, needed - hit_blocks)
                 reqs.append(req)
 
             while self.scheduler.has_pending():
                 batch = self.scheduler.schedule()
                 if batch is None:
                     break
+                if batch.mode == "prefill":
+                    self.stats["prefill_calls"] += 1
+                    self.stats["prefill_tokens"] += sum(batch.input_lens)
+                else:
+                    self.stats["decode_calls"] += 1
+                    self.stats["decode_tokens"] += batch.size
                 logits = self._forward_logits(batch)
                 next_tokens, next_logprobs = self._sample(logits, sampling)
+                if ttft is None:
+                    ttft = time.perf_counter() - t_start
+                self.metrics.steps_total += 1
+                self.metrics.last_batch_size = batch.size
                 self.scheduler.on_step_done(batch, next_tokens, next_logprobs)
 
                 for req in batch.requests:
@@ -188,7 +319,9 @@ class RolloutEngine:
                 if req.kv_cache is not None:
                     req.kv_cache.free()
                     req.kv_cache = None
-            self.scheduler = Scheduler(self.pool, batch_size=self.max_batch)
+            self.scheduler = Scheduler(
+                self.pool, batch_size=self.max_batch, **self._scheduler_kwargs)
+            self.metrics.failed_total += len(reqs)
             raise
 
         results: list[Sample] = []
@@ -207,6 +340,24 @@ class RolloutEngine:
                 finish_reason=reason,
                 request_id=done.request_id,
             ))
+
+        # ---- 监控计数 ----
+        if ttft is None:
+            ttft = time.perf_counter() - t_start
+        with self.metrics.lock:
+            for _ in prompt_ids:
+                self.metrics.ttfts.append(ttft)
+        self.metrics.tokens_total += sum(len(s.token_ids) for s in results)
+        self.metrics.finished_total += sum(
+            1 for s in results if s.finish_reason != "error")
+        self.metrics.failed_total += sum(
+            1 for s in results if s.finish_reason == "error")
+        self.metrics.prefill_tokens_total = self.stats["prefill_tokens"]
+        self.metrics.decode_tokens_total = self.stats["decode_tokens"]
+        if self.pool is not None:
+            self.metrics.prefix_cache_hits_total = self.pool.prefix_hits
+            self.metrics.prefix_cache_hit_blocks_total = (
+                self.pool.prefix_hit_blocks)
         return results
 
     def generate(self, prompt_ids: list[int],
@@ -229,6 +380,7 @@ class RolloutEngine:
             input_ids,
             kv_cache=caches,
             input_lens=batch.input_lens,
+            mode=batch.mode,
             last_positions=last,
         )
         return logits[:, -1, :]
@@ -266,9 +418,21 @@ class RolloutEngine:
         return {
             "blocks": self.pool.total_blocks,
             "free": self.pool.free_count,
+            "cached": self.pool.cached_count,
+            "cache_capacity": self.pool.max_cached_blocks,
+            "prefix_hits": self.pool.prefix_hits,
+            "prefix_hit_blocks": self.pool.prefix_hit_blocks,
+            "prefix_partial_hits": self.pool.prefix_partial_hits,
+            "prefix_partial_hit_blocks": self.pool.prefix_partial_hit_blocks,
+            "cache_evictions": self.pool.cache_evictions,
             "tokens_per_block": BLOCK_SIZE,
             "capacity_tokens": self.pool.total_blocks * BLOCK_SIZE,
         }
+
+    @property
+    def runtime_stats(self) -> dict:
+        """prefill/decode 调用与 token 数（benchmark/日志用，累计值）。"""
+        return dict(self.stats)
 
 
 def _cap_blocks(blocks: int, config, block_size: int, device, ratio: float) -> int:
@@ -309,6 +473,10 @@ def build(
     kv_ratio: float = 0.55,
     use_graph: bool = False,
     device: str | torch.device | None = None,
+    prefix_cache: bool = True,
+    prefix_partial_min: int = 1024,
+    chunk_size: int = 0,
+    evict_on_demand: bool = True,
 ) -> RolloutEngine:
     """独立使用（不训练）时的完整装配。"""
     model, tokenizer, device = load_model(model_path, device)
@@ -318,6 +486,10 @@ def build(
         model, tokenizer,
         max_batch=max_batch, max_seq_len=max_seq_len,
         kv_ratio=kv_ratio, runner=runner, device=device,
+        prefix_cache=prefix_cache,
+        prefix_partial_min=prefix_partial_min,
+        chunk_size=chunk_size,
+        evict_on_demand=evict_on_demand,
     )
 
 

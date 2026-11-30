@@ -13,6 +13,8 @@
 """
 
 import torch
+from collections import OrderedDict
+
 from .kernels.paged_attention import update_kv_batch_triton
 
 
@@ -55,6 +57,27 @@ class KVCachePool:
         self.free_block_ids = list(range(num_blocks))
         self.total_blocks = num_blocks
 
+        # ---- 前缀缓存（阶段 1：完全命中）----
+        # block_refs: 每块引用计数（0 = 空闲 / 缓存待用；>0 = 活跃请求持有）
+        # _prefix_index: 块哈希 -> 物理块（只含内容完整、ref 可复用的块）
+        # _block_hashes: 物理块 -> 哈希（淘汰时反向删除索引）
+        # _cached_lru:   ref=0 的可淘汰缓存块（LRU 顺序）
+        self.block_refs = [0] * num_blocks
+        self._prefix_index: dict[int, int] = {}
+        self._block_hashes: dict[int, int] = {}
+        self._cached_lru: OrderedDict[int, None] = OrderedDict()
+        # 链感知淘汰：hash → 子块 hash 集合 / 块 → 父 hash。
+        # 淘汰时优先选"叶节点"（无子块），避免淘汰链头后整条前缀无法命中。
+        self._children: dict[int, set[int]] = {}
+        self._block_parents: dict[int, int] = {}
+        # 缓存上限：75% 物理块（留 25% 给活跃请求的 prefill/decode）
+        self.max_cached_blocks = max(1, int(num_blocks * 0.75))
+        self.prefix_hits = 0          # 完全命中请求数（统计用）
+        self.prefix_hit_blocks = 0    # 完全命中复用块数（统计用）
+        self.prefix_partial_hits = 0  # 部分命中请求数（统计用）
+        self.prefix_partial_hit_blocks = 0  # 部分命中复用块数（统计用）
+        self.cache_evictions = 0      # 容量压力下强制淘汰的缓存块数（统计用）
+
     def alloc(self, n: int):
         """从空闲池取出 n 个物理块，返回块 ID 列表
 
@@ -62,6 +85,9 @@ class KVCachePool:
         槽位，若不清零，decode 的 seq_len 增长到未覆盖槽时会读到上一请求的
         残留 KV → 跨请求串扰（vLLM 的 --zero-initialized-kv-cache 同理）。
         首次分配的块在 __init__ 已是 torch.zeros，无需重复清零。
+
+        注意：前缀缓存块**不在** free_block_ids 里（它们保留 K/V 等待复用），
+        所以 alloc 永远不会拿到缓存块，也就不会误清零。
         """
         if len(self.free_block_ids) < n:
             raise RuntimeError(f"OOM: 请求 {n} 块, 剩余 {len(self.free_block_ids)} / {self.total_blocks}")
@@ -70,15 +96,182 @@ class KVCachePool:
         for blk in allocated:
             self.k_buffer[blk].zero_()
             self.v_buffer[blk].zero_()
+            self.block_refs[blk] = 1
         return allocated
 
     def free(self, block_ids: list):
-        """归还物理块"""
+        """归还物理块（立即回空闲池，不做前缀缓存登记）
+
+        普通路径（测试 / 占位句柄 / 哑行）用；请求级释放走
+        PagedKVCache.free() → release_block()（会把完整块登记为缓存）。
+        """
+        for blk in block_ids:
+            h = self._block_hashes.pop(blk, None)
+            if h is not None and self._prefix_index.get(h) == blk:
+                del self._prefix_index[h]
+            self._cached_lru.pop(blk, None)
+            self.block_refs[blk] = 0
         self.free_block_ids.extend(block_ids)
 
     @property
     def free_count(self):
         return len(self.free_block_ids)
+
+    # ---- 前缀缓存：匹配 / 引用 / 淘汰 ----
+
+    @property
+    def cached_count(self) -> int:
+        """当前可复用的缓存块数（ref=0，未淘汰）"""
+        return len(self._cached_lru)
+
+    def match_prefix_partial(self, hashes: list[int]) -> list[int]:
+        """最长前缀匹配：逐块查，遇到 miss 停止
+
+        返回已命中的块列表（ref++，从 LRU 移出）。调用方负责：
+          - 全命中 → 阶段 1 快速路径
+          - 部分命中 → 绑定前缀块，prefill 后缀
+          - 放弃使用 → 对每个块 release_block(blk, hashes[i])
+        """
+        blocks: list[int] = []
+        for h in hashes:
+            blk = self._prefix_index.get(h)
+            if blk is None:
+                break
+            self.block_refs[blk] += 1
+            self._cached_lru.pop(blk, None)
+            blocks.append(blk)
+        return blocks
+
+    def match_prefix(self, hashes: list[int]) -> list[int] | None:
+        """按哈希序列取缓存块并 ref++（要求全部命中）
+
+        任一缺失返回 None（已取的块自动 release）。
+        """
+        blocks = self.match_prefix_partial(hashes)
+        if len(blocks) != len(hashes):
+            for b, h in zip(blocks, hashes):
+                self.release_block(b, h)
+            return None
+        return blocks
+
+    def release_block(self, block_id: int, block_hash: int | None = None,
+                      parent_hash: int = 0):
+        """请求释放块：ref--，归零后按规则处理
+
+        - 有哈希（完整 prompt 块）→ 恢复/登记为缓存块（保留 K/V，LRU 可淘汰）
+        - 无哈希（decode 生产块 / 不完整块）→ 清零回空闲池
+
+        parent_hash 用于维护哈希链（链感知淘汰：优先淘汰链尾）。
+        注意命中复用的情况：块一直在 `_prefix_index` 里（内容有效），
+        match 时只是从 LRU 队列移出；释放时 ref 归零 → 放回 LRU 即可。
+        """
+        self._release_ref(block_id)
+        if self.block_refs[block_id] > 0:
+            return
+        if block_hash is not None:
+            existing = self._prefix_index.get(block_hash)
+            if existing is None:
+                # 请求自己 prefill 出的新块：登记为缓存
+                self._prefix_index[block_hash] = block_id
+                self._block_hashes[block_id] = block_hash
+                self._block_parents[block_id] = parent_hash
+                self._children.setdefault(parent_hash, set()).add(block_hash)
+                self._cached_lru[block_id] = None
+                self._evict_cache()
+                return
+            if existing == block_id:
+                # 原本就是缓存块（被命中复用）：恢复 LRU 待用
+                self._block_hashes[block_id] = block_hash
+                self._block_parents[block_id] = parent_hash
+                self._cached_lru[block_id] = None
+                self._evict_cache()
+                return
+            # 同哈希已有另一个缓存块（内容重复）→ 本块直接回收
+        self._clear_and_free(block_id)
+
+    def copy_block(self, src: int, dst: int):
+        """复制物理块全部层 K/V（前缀缓存 COW 用；dst 由 alloc 得到，ref=1）"""
+        self.k_buffer[dst].copy_(self.k_buffer[src])
+        self.v_buffer[dst].copy_(self.v_buffer[src])
+
+    def _release_ref(self, block_id: int):
+        assert self.block_refs[block_id] > 0, \
+            f"块 {block_id} 引用计数为 0，不能 release"
+        self.block_refs[block_id] -= 1
+
+    def _clear_and_free(self, block_id: int):
+        self.k_buffer[block_id].zero_()
+        self.v_buffer[block_id].zero_()
+        self.block_refs[block_id] = 0
+        self.free_block_ids.append(block_id)
+
+    def clear_prefix_cache(self):
+        """清空前缀缓存（基准测试每轮重置，避免同一组 prompt 命中污染对比）"""
+        while self._cached_lru:
+            blk, _ = self._cached_lru.popitem(last=False)
+            h = self._block_hashes.pop(blk, None)
+            parent = self._block_parents.pop(blk, 0)
+            if h is not None:
+                if self._prefix_index.get(h) == blk:
+                    del self._prefix_index[h]
+                kids = self._children.get(parent)
+                if kids is not None:
+                    kids.discard(h)
+                    if not kids:
+                        del self._children[parent]
+            self._clear_and_free(blk)
+
+    def _evict_one(self) -> bool:
+        """淘汰一个缓存块（链感知：优先叶节点），返回是否成功
+
+        链感知：优先淘汰"叶节点"（没有子块在缓存中的块），
+        避免淘汰链头后剩余块无法从 prompt 开头匹配（命中率骤降）。
+        若全部块都有子块（整条链都在缓存里），退回 LRU 最旧。
+        """
+        if not self._cached_lru:
+            return False
+        victim = None
+        for blk in self._cached_lru:
+            h = self._block_hashes.get(blk)
+            if h is not None and not self._children.get(h):
+                victim = blk
+                break
+        if victim is None:
+            victim = next(iter(self._cached_lru))
+        self._cached_lru.pop(victim, None)
+        h = self._block_hashes.pop(victim, None)
+        parent = self._block_parents.pop(victim, 0)
+        if h is not None:
+            if self._prefix_index.get(h) == victim:
+                del self._prefix_index[h]
+            kids = self._children.get(parent)
+            if kids is not None:
+                kids.discard(h)
+                if not kids:
+                    del self._children[parent]
+        self._clear_and_free(victim)
+        return True
+
+    def _evict_cache(self):
+        """缓存超过上限时按 LRU/链感知淘汰（释放路径的正常容量控制）"""
+        while len(self._cached_lru) > self.max_cached_blocks:
+            if not self._evict_one():
+                break
+
+    def evict_cache_for(self, need: int) -> int:
+        """容量压力下强制淘汰 ref=0 的缓存块，为活跃请求腾出空间
+
+        Args:
+            need: 需要增加的 free 块数
+        Returns:
+            实际释放的块数（可能 < need，说明缓存已空）
+        仅淘汰 `_cached_lru` 中的块（ref=0）；被活跃请求持有的块不受影响。
+        """
+        freed = 0
+        while freed < need and self._evict_one():
+            freed += 1
+        self.cache_evictions += freed
+        return freed
 
     # ---- 常驻 2D 块表：行槽位管理 ----
 
@@ -133,9 +326,11 @@ class PagedKVCache:
         # kernel / update 直接读它，避免每层组装 (B, max_pages) 的 HtoD/D2D
         # 拷贝（profiler 显示批路径每层 zeros + B 次行拷贝 + seq_len HtoD）。
         self.row_id = pool.alloc_row()
-        max_pages = (pool.max_seq_len + pool.block_size - 1) // pool.block_size
         self.block_table_tensor = pool.block_table_2d[self.row_id]  # (max_pages,) 行视图
         self.num_pages = 0       # 当前已分配的页数（与 len(block_table) 同步）
+        # 与 block_table 对齐的块哈希（仅"完整 prompt 块"有值）：
+        # 请求结束 free 时，有哈希的块登记进前缀缓存（保留 K/V）。
+        self.block_hashes: list[int | None] = []
 
     def _allocate_block(self):
         # 越界保护：超过 max_seq_len 对应的页数说明请求超长，
@@ -146,7 +341,23 @@ class PagedKVCache:
         new = self._pool.alloc(1)
         self.block_table.append(new[0])
         self.block_table_tensor[self.num_pages] = new[0]   # 行视图 → 常驻 2D 表同步写
+        self.block_hashes.append(None)
         self.num_pages += 1
+
+    def bind_prefix(self, block_ids: list[int], hashes: list[int]):
+        """绑定已命中的前缀块（块 ref 已由 pool.match_prefix 增加）
+
+        用于前缀缓存完全命中：请求直接持有这些共享块（只读），
+        seq_len 由调用方设为命中长度；decode 从新块继续写。
+        """
+        assert not self.block_table, "bind_prefix 只能在空块表上调用"
+        assert len(block_ids) == len(hashes)
+        assert len(block_ids) <= self.block_table_tensor.shape[0], "命中块数超过 max_pages"
+        self.block_table = list(block_ids)
+        self.block_hashes = list(hashes)
+        self.num_pages = len(block_ids)
+        for i, blk in enumerate(block_ids):
+            self.block_table_tensor[i] = blk
 
 
     def reserve_next(self):
@@ -162,9 +373,27 @@ class PagedKVCache:
             self._allocate_block()
 
     def get_kv(self, layer_idx: int):
-        """读取该层已缓存的所有 K, V"""
+        """读取该层已缓存的所有 K, V → (1, Hkv, seq_len, D)
+
+        GPU 上走"一次高级索引 gather"：k_buffer[ids, layer] 一次取出所有页，
+        再 permute+reshape 成连续序列——替代逐页 Python 循环 + torch.cat
+        （前缀缓存部分命中的 prefill 每层都要读历史，逐页 cat 会产生
+        17×2 次小 kernel，28 层累计上千次，CPU 提交成为瓶颈）。
+        """
         if self.seq_len == 0 or not self.block_table:
             return None, None
+
+        kbuf = self._pool.k_buffer
+        if kbuf.is_cuda:
+            ids = torch.tensor(self.block_table, dtype=torch.long,
+                               device=kbuf.device)
+            k = kbuf[ids, layer_idx]                    # (P, Hkv, BS, D)
+            v = self._pool.v_buffer[ids, layer_idx]
+            k = k.permute(1, 0, 2, 3).reshape(
+                k.shape[1], -1, k.shape[3])[:, :self.seq_len]
+            v = v.permute(1, 0, 2, 3).reshape(
+                v.shape[1], -1, v.shape[3])[:, :self.seq_len]
+            return k.unsqueeze(0), v.unsqueeze(0)
 
         k_pages = [self._pool.k_buffer[pid, layer_idx] for pid in self.block_table]
         v_pages = [self._pool.v_buffer[pid, layer_idx] for pid in self.block_table]
@@ -219,10 +448,15 @@ class PagedKVCache:
         self._pool.seq_lens[self.row_id] = self.seq_len
 
     def free(self):
-        """归还所有物理块到共享池 + 归还常驻表行号"""
+        """归还所有物理块（完整 prompt 块登记进前缀缓存）+ 归还常驻表行号"""
         if self.block_table:
-            self._pool.free(self.block_table)
+            for i, blk in enumerate(self.block_table):
+                h = self.block_hashes[i] if i < len(self.block_hashes) else None
+                parent = (self.block_hashes[i - 1]
+                          if i > 0 and i - 1 < len(self.block_hashes) else 0)
+                self._pool.release_block(blk, h, parent or 0)
             self.block_table = []
+            self.block_hashes = []
             self.num_pages = 0      # GPU 张量内容无需清零（只读前 num_pages 项）
         self.seq_len = 0
         self._pool.free_row(self.row_id)
