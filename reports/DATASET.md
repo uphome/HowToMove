@@ -58,6 +58,11 @@ Map = 尺寸 + 具体 walls + start + goal
 `id` 是 map 的唯一标识；`hash` 是
 `(width,height,walls,start,goal)` 的内容哈希。
 
+`shortest` 是四邻域 BFS 最短距离，`detour = shortest - manhattan(start, goal)`。
+由于只允许上下左右移动，`detour` 必为偶数，因此生成规则中的 `min_detour`
+只使用 0/2/4。坐标、四邻域和奇偶性的详细说明见
+[`docs/GRID.md`](../docs/GRID.md)。
+
 ### 2.2 Map 唯一性判定
 
 Map 是否相同，不由文件名、生成 seed 或 Python 对象决定，而由规范化后的
@@ -236,6 +241,9 @@ python scripts/build_maps_v3.py \
 3. L1–L4 按 wall-set hash 排序；L0 按 map hash 排序；
 4. 每级取 800/100/100 填入 train/val/test；
 5. 写 manifest 和 sha256。
+
+> 生成约束中的 `min_detour` 只使用偶数（0/2/4），原因见
+> [`docs/GRID.md`](../docs/GRID.md)。
 
 ---
 

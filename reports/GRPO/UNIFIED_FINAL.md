@@ -148,6 +148,96 @@ last 20 updates:  60.0%
 每条记录包含 step reward、trajectory total reward、group advantage、
 KL、loss、clip fraction 和梯度范数。
 
+### 4.1 曲线不是平滑学习曲线
+
+训练是 one-map-per-update：
+
+```text
+1 map × G=8 trajectories → 1 optimizer step
+```
+
+324 个 update 使用 324 张不同的 hard map。每次曲线的点来自不同的地图，
+因此 reward/success 的绝对值不能直接横向比较。
+
+早期 pool 按 level round-robin：
+
+```text
+L1 → L2 → L3 → L4 → L1 → ...
+```
+
+各 level 难度不同，曲线会呈现周期性；G=8 的 success 又是二项采样，
+单张地图的方差很大。
+
+### 4.2 梯度没有消失，但有效更新在变小
+
+| 阶段 | success | mean reward | grad_norm |
+|---|---:|---:|---:|
+| first 20 | 0.444 | 1.46 | 0.130 |
+| updates 101–120 | 0.656 | 32.72 | 0.123 |
+| updates 201–220 | 0.631 | 29.11 | 0.114 |
+| last 20 | 0.600 | 27.47 | 0.134 |
+
+adapter 参数变化量：
+
+```text
+chunk1  → chunk5    L2 delta = 0.375
+chunk5  → chunk9    L2 delta = 0.339
+chunk9  → chunk13   L2 delta = 0.306
+chunk13 → chunk17   L2 delta = 0.262
+```
+
+结论：
+
+- 梯度仍然存在；
+- 参数仍在变化；
+- 但后期每个 chunk 的有效变化变小；
+- 这更像是训练平台期，不是梯度消失。
+
+另一个工程问题：分 chunk 续跑时当前只恢复 adapter，
+没有恢复 AdamW optimizer state，可能影响后期的更新幅度。
+
+### 4.3 KL 不是约束权重过大
+
+当前训练配置：
+
+```text
+beta = 0.0
+loss = pg + beta * KL
+```
+
+因此 KL 不进入梯度，只作为诊断量。
+
+KL 使用：
+
+```text
+KL = ref_logps - new_logps
+```
+
+它是单样本 k1 估计，可以为负。当前 KL 约 `-0.07`，不代表策略发散，
+也不能说明 KL 约束太强。
+
+### 4.4 后期 V 形缺口
+
+约 update 236–265 出现 loss 和 KL 同时下降再恢复：
+
+| update | level | success | loss | KL |
+|---:|---|---:|---:|---:|
+| 236 | L4 | 3/8 | -0.553 | -0.217 |
+| 245 | L3 | 4/8 | -0.462 | -0.128 |
+| 250 | L4 | 3/8 | -0.416 | -0.181 |
+| 256 | L4 | 2/8 | -0.466 | -0.206 |
+| 265 | L3 | 1/8 | -0.637 | -0.200 |
+
+这段时间对应 hard L3/L4 地图和 mixed-success group：
+
+- 少数成功轨迹 advantage 为正；
+- 模型提高这些成功轨迹的概率；
+- policy-gradient loss 变负；
+- new_logps 高于 reference，KL 也变负；
+- 换到下一张地图后轨迹组成变化，曲线恢复。
+
+所以 V 形更像局部 hard map 的统计波动，而不是训练发散。
+
 ---
 
 ## 5. 评估说明
