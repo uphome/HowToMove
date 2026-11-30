@@ -756,6 +756,9 @@ test +11
 L4 test: 90 -> 95
 ```
 
+V3 GRPO 训练曲线与 V1/V2 一致：浅色 raw + 深色 centered MA20；
+固定 val 只有 4 个评估点，保留原始点。
+
 三轮最终结果：
 
 ```text

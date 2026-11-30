@@ -120,8 +120,30 @@ def metric_points(history: list[dict], key: str) -> tuple[list[int],
     return xs, ys
 
 
-def plot_metrics(history: list[dict], out_dir: str) -> None:
-    """画训练指标：reward / KL / loss / success，以及 reward 的 min/max 带。"""
+def moving_average(values: list[float], window: int) -> list[float]:
+    """Centered moving average，边界处自动缩短窗口。
+
+    与 SFT loss 的平滑方式一致；GRPO 默认 window=20，便于和 V1/V2 对比。
+    """
+    window = max(1, int(window))
+    n = len(values)
+    if window == 1 or n < 2:
+        return list(values)
+    half = window // 2
+    prefix = [0.0]
+    for value in values:
+        prefix.append(prefix[-1] + value)
+    out = []
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        out.append((prefix[hi] - prefix[lo]) / (hi - lo))
+    return out
+
+
+def plot_metrics(history: list[dict], out_dir: str,
+                 smooth_window: int = 20) -> None:
+    """画训练指标：raw + centered MA，以及 reward 的 group min/max 带。"""
     # 无显示环境用 Agg 后端，避免 import pyplot 时依赖 X server。
     import matplotlib
     matplotlib.use("Agg")
@@ -136,10 +158,19 @@ def plot_metrics(history: list[dict], out_dir: str) -> None:
         if not xs:
             return
         fig, ax = plt.subplots(figsize=(8, 4.5))
-        ax.plot(xs, ys, color="#2b6cb0", linewidth=1.8)
+        if smooth_window > 1:
+            ax.plot(xs, ys, color="#9ecae1", linewidth=0.8, alpha=0.45,
+                    label="raw")
+            ax.plot(xs, moving_average(ys, smooth_window),
+                    color="#2b6cb0", linewidth=1.9,
+                    label=f"MA {smooth_window}")
+            ax.set_title(f"{title} (MA {smooth_window})")
+            ax.legend(fontsize=8)
+        else:
+            ax.plot(xs, ys, color="#2b6cb0", linewidth=1.8)
+            ax.set_title(title)
         ax.set_xlabel("update")
         ax.set_ylabel(key)
-        ax.set_title(title)
         ax.grid(alpha=0.25)
         fig.tight_layout()
         fig.savefig(out / filename, dpi=150)
@@ -150,7 +181,7 @@ def plot_metrics(history: list[dict], out_dir: str) -> None:
     one("loss", "GRPO loss", "grpo_loss.png")
     one("success_rate", "GRPO success rate", "grpo_success.png")
 
-    # Reward curve with min/max band：额外展示组内奖励范围。
+    # Reward curve with group min/max band：原始范围 + 平滑后的趋势。
     xs = [int(r["update"]) for r in history if "reward_min" in r]
     means = [float(r["mean_reward"]) for r in history
              if "reward_min" in r]
@@ -160,13 +191,21 @@ def plot_metrics(history: list[dict], out_dir: str) -> None:
              if "reward_min" in r]
     if xs:
         fig, ax = plt.subplots(figsize=(8, 4.5))
-        ax.plot(xs, means, color="#2b6cb0", linewidth=1.8,
-                label="mean reward")
-        ax.fill_between(xs, lows, highs, color="#2b6cb0", alpha=0.15,
-                        label="min/max")
+        ax.fill_between(xs, lows, highs, color="#2b6cb0", alpha=0.12,
+                        label="group min/max")
+        ax.plot(xs, means, color="#9ecae1", linewidth=0.8, alpha=0.45,
+                label="raw")
+        if smooth_window > 1:
+            ax.plot(xs, moving_average(means, smooth_window),
+                    color="#2b6cb0", linewidth=1.9,
+                    label=f"MA {smooth_window}")
+            ax.set_title(f"GRPO reward (group range) (MA {smooth_window})")
+        else:
+            ax.plot(xs, means, color="#2b6cb0", linewidth=1.8,
+                    label="mean reward")
+            ax.set_title("GRPO reward (group range)")
         ax.set_xlabel("update")
         ax.set_ylabel("trajectory reward")
-        ax.set_title("GRPO reward (group range)")
         ax.grid(alpha=0.25)
         ax.legend(fontsize=8)
         fig.tight_layout()
@@ -315,6 +354,9 @@ def main() -> int:
     ap.add_argument("--engine-jsonl", default="",
                     help="append per-update engine snapshots (JSONL); "
                          "empty disables monitoring")
+    ap.add_argument("--smooth-window", type=int, default=20,
+                    help="centered moving-average window for GRPO "
+                         "training curves")
     args = ap.parse_args()
 
     # 基础参数校验；固定 Python/Torch 随机种子，保证 rollout 可复现。
@@ -324,6 +366,8 @@ def main() -> int:
         ap.error("repeats-per-map must be positive")
     if args.eval_every < 0:
         ap.error("eval-every must be >= 0")
+    if args.smooth_window < 1:
+        ap.error("smooth-window must be >= 1")
     random.seed(args.seed)
     torch.manual_seed(args.seed)
 
@@ -559,7 +603,8 @@ def main() -> int:
     save_path = save_dir / "grpo_agent.pt"
     trainer.save(str(save_path))
     print(f"adapter -> {save_path}")
-    plot_metrics(history, str(save_dir / "curves"))
+    plot_metrics(history, str(save_dir / "curves"),
+                 smooth_window=args.smooth_window)
     plot_evals(evals, str(save_dir / "curves"))
     persist()
 

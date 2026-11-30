@@ -35,6 +35,7 @@ mkdir -p "$OUT"
   --eval-every 20 \
   --eval-pool experiments/agentic_rl_v2/eval_pool_val_100.json \
   --eval-batch-size 8 \
+  --smooth-window 20 \
   --resume-optimizer \
   --no-eval \
   --save-dir "$OUT/final" \

@@ -59,7 +59,7 @@ checkpoint：
 /tmp/opencode/agentic_rl_v3_sft4/sft4/sft_agent.pt
 ```
 
-loss 曲线：
+loss 曲线：浅色为 per-step loss，深色为 **50-step moving average**。
 
 ![V3 4-step SFT loss](curves/sft4/sft_loss.png)
 
@@ -93,7 +93,7 @@ checkpoint：
 /tmp/opencode/agentic_rl_v3_sft8/sft8/sft_agent.pt
 ```
 
-loss 曲线：
+loss 曲线：同样为 per-step loss + **50-step moving average**。
 
 ![V3 8-step SFT loss](curves/sft8/sft_loss.png)
 
@@ -169,7 +169,9 @@ eval every:    20 updates
 
 训练过程中 success 稳定在 95/100，碰撞数持续下降。
 
-GRPO 训练曲线：
+GRPO 训练曲线使用与 V1/V2 一致的 **raw + centered MA20**：浅色为逐 update
+原始值，深色为窗口 20 的 centered moving average。固定 val 只有 4 个评估点，
+因此保留原始点，不做平滑。
 
 Mean reward：
 
@@ -187,7 +189,7 @@ KL：
 
 ![V3 failed-pool GRPO KL](curves/grpo/grpo_kl.png)
 
-固定 val 曲线：
+固定 val 曲线（原始点，不平滑）：
 
 ![V3 failed-pool eval success](curves/grpo/eval_success.png)
 

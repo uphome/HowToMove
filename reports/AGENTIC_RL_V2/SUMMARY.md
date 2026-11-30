@@ -134,6 +134,8 @@ batch shuffle 解决了 loss 曲线问题，但单独看 SFT，训练顺序变�
 
 ### 3.3 SFT loss 曲线
 
+浅色为 per-step loss，深色为 **50-step moving average**（`sft_agent.py` 默认值）。
+
 L0：
 
 ![V2 L0 SFT loss](curves/sft/l0_loss.png)

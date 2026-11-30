@@ -164,4 +164,4 @@ scripts/render_agent_rollouts.py
 
 | 文档 | 说明 |
 |---|---|
-| [`AGENTIC_RL_V3/SUMMARY.md`](AGENTIC_RL_V3/SUMMARY.md) | 4-step / 8-step SFT、失败池筛选和失败池 GRPO 最终结果 |
+| [`AGENTIC_RL_V3/SUMMARY.md`](AGENTIC_RL_V3/SUMMARY.md) | 4-step / 8-step SFT、失败池筛选和失败池 GRPO 最终结果（含 raw + MA20 曲线） |

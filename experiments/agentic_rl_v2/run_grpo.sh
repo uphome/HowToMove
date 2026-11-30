@@ -69,6 +69,7 @@ for ((offset = 0; offset < POOL_SIZE; offset += CHUNK_MAPS)); do
     --eval-every "$EVAL_EVERY" \
     --eval-pool "$EVAL_POOL" \
     --eval-batch-size 8 \
+    --smooth-window 20 \
     --resume-optimizer \
     --no-eval \
     --save-dir "$out" \
